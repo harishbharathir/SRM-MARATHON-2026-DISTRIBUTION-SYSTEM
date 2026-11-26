@@ -3,4 +3,5 @@ dist/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+data/distribution-state.json*
 .DS_Store

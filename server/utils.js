@@ -112,6 +112,56 @@ function compareSizes(a, b) {
   return String(a).localeCompare(String(b));
 }
 
+const MONTHS_SHORT = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+};
+
+function parseFlexibleTimestampToIso(value) {
+  const raw = cleanText(value);
+  if (!raw) return null;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(raw)) {
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? raw : d.toISOString();
+  }
+  const m = raw.match(
+    /^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4}),\s+(\d{1,2}):(\d{2}):(\d{2})\s*(am|pm)$/i
+  );
+  if (m) {
+    const day = Number(m[1]);
+    const month = MONTHS_SHORT[m[2].toLowerCase()];
+    const year = Number(m[3]);
+    let hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    const ampm = m[7].toLowerCase();
+    if (month !== undefined) {
+      if (ampm === 'pm' && hour !== 12) hour += 12;
+      if (ampm === 'am' && hour === 12) hour = 0;
+      return new Date(Date.UTC(year, month, day, hour, minute, second, 0)).toISOString();
+    }
+  }
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+function isTruthyClaimStatus(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value === 1;
+  const norm = cleanText(value).toUpperCase();
+  return norm === 'CLAIMED' || norm === 'YES' || norm === 'TRUE' || norm === '1';
+}
+
 module.exports = {
   cleanText,
   normalizeBib,
@@ -120,4 +170,6 @@ module.exports = {
   normalizeMobile,
   normalizeSize,
   compareSizes,
+  parseFlexibleTimestampToIso,
+  isTruthyClaimStatus,
 };

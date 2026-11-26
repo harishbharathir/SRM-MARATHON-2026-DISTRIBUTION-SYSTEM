@@ -53,7 +53,7 @@ export default function AdminView() {
   const [committingImport, setCommittingImport] = useState(false);
   const [previewData, setPreviewData] = useState(null);
   const [mapping, setMapping] = useState({});
-  const [importMode, setImportMode] = useState('replace');
+  const [importMode, setImportMode] = useState('merge');
   const [importResult, setImportResult] = useState(null);
 
   // Counter form state
@@ -171,6 +171,15 @@ export default function AdminView() {
       pushToast({ type: 'warning', title: 'Bib ID Required', message: 'Please map the Bib ID column.' });
       return;
     }
+    if (
+      importMode === 'replace' &&
+      stats.totals.totalParticipants > 0 &&
+      !window.confirm(
+        `Replace all ${stats.totals.totalParticipants} existing participants? Choose "Merge / Upsert" instead if you want to keep current distribution progress.`
+      )
+    ) {
+      return;
+    }
     setCommittingImport(true);
     try {
       const res = await apiJson('/api/upload/commit', {
@@ -197,6 +206,14 @@ export default function AdminView() {
   };
 
   const handleSeedSample = async () => {
+    if (
+      stats.totals.totalParticipants > 0 &&
+      !window.confirm(
+        `Replace all ${stats.totals.totalParticipants} current runners and claims with 60 demo runners?`
+      )
+    ) {
+      return;
+    }
     try {
       const res = await apiJson('/api/seed-sample', {
         method: 'POST',

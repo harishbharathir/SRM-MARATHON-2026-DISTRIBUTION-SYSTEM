@@ -8,10 +8,16 @@ const {
   normalizeMobile,
   normalizeSize,
   compareSizes,
+  parseFlexibleTimestampToIso,
+  isTruthyClaimStatus,
 } = require('./utils');
 
 const STATIC_PARTICIPANTS_PATH =
   process.env.SRM_STATIC_PARTICIPANTS_PATH || path.join(__dirname, 'data', 'participants.json');
+const STATIC_LOGS_PATH =
+  process.env.SRM_STATIC_LOGS_PATH || path.join(__dirname, 'data', 'claim_logs.json');
+const STATE_FILE_PATH =
+  process.env.SRM_STATE_PATH || path.join(__dirname, '..', 'data', 'distribution-state.json');
 
 const DEFAULT_SETTINGS = {
   activeMode: 'jersey',
@@ -43,6 +49,7 @@ function createEmptyStore() {
 
   return {
     initialized: true,
+    explicitlyCleared: false,
     settings: { ...DEFAULT_SETTINGS },
     counters,
     nextCounterId: counters.length + 1,
@@ -54,6 +61,163 @@ function createEmptyStore() {
     nextLogId: 1,
     staticSeedCount: 0,
   };
+}
+
+function serializeStoreForDisk(s) {
+  return {
+    version: 1,
+    savedAt: new Date().toISOString(),
+    explicitlyCleared: Boolean(s.explicitlyCleared),
+    settings: s.settings,
+    counters: s.counters,
+    nextCounterId: s.nextCounterId,
+    participants: s.participants,
+    nextParticipantId: s.nextParticipantId,
+    claimLogs: s.claimLogs,
+    nextLogId: s.nextLogId,
+    staticSeedCount: s.staticSeedCount,
+  };
+}
+
+function persistStore(s) {
+  if (!s) return;
+  const dir = path.dirname(STATE_FILE_PATH);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = `${STATE_FILE_PATH}.tmp`;
+  const bakPath = `${STATE_FILE_PATH}.bak`;
+  const json = JSON.stringify(serializeStoreForDisk(s));
+
+  fs.writeFileSync(tmpPath, json, 'utf8');
+  if (fs.existsSync(STATE_FILE_PATH)) {
+    try {
+      fs.copyFileSync(STATE_FILE_PATH, bakPath);
+    } catch {
+      // Best-effort backup before atomic replace
+    }
+  }
+  try {
+    fs.renameSync(tmpPath, STATE_FILE_PATH);
+  } catch (err) {
+    // Windows fallback when antivirus/indexer briefly holds the target file
+    fs.copyFileSync(tmpPath, STATE_FILE_PATH);
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup failure
+    }
+  }
+}
+
+function normalizeLoadedParticipant(raw, fallbackId) {
+  const bibDisplay = formatBibDisplay(raw.bib_id ?? raw.bibId);
+  const bibNorm = raw.bib_norm || normalizeBib(bibDisplay);
+  const name = cleanText(raw.name) || (bibDisplay ? `Runner ${bibDisplay}` : '');
+  const email = cleanText(raw.email);
+  return {
+    id: Number(raw.id) || fallbackId,
+    bib_id: bibDisplay,
+    bib_norm: bibNorm,
+    alt_bibs_norm: Array.isArray(raw.alt_bibs_norm)
+      ? raw.alt_bibs_norm
+      : extractAltBibsNorm(raw, bibNorm),
+    name,
+    name_lower: raw.name_lower || name.toLowerCase(),
+    mobile: cleanMobileRaw(raw.mobile),
+    mobile_norm: raw.mobile_norm || normalizeMobile(raw.mobile),
+    email,
+    email_lower: raw.email_lower || email.toLowerCase(),
+    gender: cleanText(raw.gender),
+    category: cleanText(raw.category) || 'General',
+    jersey_size: raw.jersey_size || normalizeSize(raw.jerseySize),
+    meal_type: cleanText(raw.meal_type ?? raw.mealType) || 'Standard',
+    extra: raw.extra && typeof raw.extra === 'object' ? { ...raw.extra } : {},
+    jersey_claimed: raw.jersey_claimed ? 1 : 0,
+    jersey_claimed_at: raw.jersey_claimed ? raw.jersey_claimed_at || null : null,
+    jersey_counter_id:
+      raw.jersey_claimed && raw.jersey_counter_id != null ? Number(raw.jersey_counter_id) : null,
+    jersey_counter_name: raw.jersey_claimed ? raw.jersey_counter_name || null : null,
+    jersey_operator: raw.jersey_claimed ? cleanText(raw.jersey_operator) : '',
+    meal_claimed: raw.meal_claimed ? 1 : 0,
+    meal_claimed_at: raw.meal_claimed ? raw.meal_claimed_at || null : null,
+    meal_counter_id:
+      raw.meal_claimed && raw.meal_counter_id != null ? Number(raw.meal_counter_id) : null,
+    meal_counter_name: raw.meal_claimed ? raw.meal_counter_name || null : null,
+    meal_operator: raw.meal_claimed ? cleanText(raw.meal_operator) : '',
+    created_at: raw.created_at || new Date().toISOString(),
+  };
+}
+
+function tryReadJsonState(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.participants)) return null;
+    // Guard against accidentally initialized empty state when not explicitly cleared
+    if (parsed.participants.length === 0 && !parsed.explicitlyCleared) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function loadStoreFromDisk() {
+  const parsed =
+    tryReadJsonState(STATE_FILE_PATH) || tryReadJsonState(`${STATE_FILE_PATH}.bak`);
+  if (!parsed) return null;
+
+  const base = createEmptyStore();
+  base.explicitlyCleared = Boolean(parsed.explicitlyCleared);
+  base.settings = { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) };
+
+  if (Array.isArray(parsed.counters) && parsed.counters.length > 0) {
+    base.counters = parsed.counters.map((c, idx) => ({
+      id: Number(c.id) || idx + 1,
+      name: cleanText(c.name) || `Counter ${idx + 1}`,
+      label: cleanText(c.label),
+      mode_override: ['global', 'jersey', 'meal'].includes(c.mode_override)
+        ? c.mode_override
+        : 'global',
+      is_active: c.is_active === 0 ? 0 : 1,
+      created_at: c.created_at || new Date().toISOString(),
+    }));
+  }
+  const maxCounterId = base.counters.reduce((m, c) => Math.max(m, c.id), 0);
+  base.nextCounterId = Math.max(Number(parsed.nextCounterId) || 1, maxCounterId + 1);
+
+  base.participants = parsed.participants.map((p, idx) =>
+    normalizeLoadedParticipant(p, idx + 1)
+  );
+  const maxParticipantId = base.participants.reduce((m, p) => Math.max(m, p.id), 0);
+  base.nextParticipantId = Math.max(
+    Number(parsed.nextParticipantId) || 1,
+    maxParticipantId + 1
+  );
+
+  base.claimLogs = Array.isArray(parsed.claimLogs)
+    ? parsed.claimLogs.map((l, idx) => ({
+        id: Number(l.id) || idx + 1,
+        participant_id: l.participant_id != null ? Number(l.participant_id) : null,
+        bib_id: cleanText(l.bib_id),
+        participant_name: cleanText(l.participant_name),
+        mobile: cleanMobileRaw(l.mobile),
+        distribution_type: l.distribution_type === 'meal' ? 'meal' : 'jersey',
+        action: cleanText(l.action).toLowerCase() || 'claimed',
+        counter_id: l.counter_id != null ? Number(l.counter_id) : null,
+        counter_name: cleanText(l.counter_name),
+        operator_name: cleanText(l.operator_name),
+        details: cleanText(l.details),
+        created_at: l.created_at || new Date().toISOString(),
+      }))
+    : [];
+  const maxLogId = base.claimLogs.reduce((m, l) => Math.max(m, l.id), 0);
+  base.nextLogId = Math.max(Number(parsed.nextLogId) || 1, maxLogId + 1);
+  base.staticSeedCount = Number(parsed.staticSeedCount) || 0;
+
+  rebuildParticipantIndexes(base);
+  return base;
 }
 
 function extractAltBibsNorm(rec, primaryBibNorm) {
@@ -104,15 +268,34 @@ function loadStaticParticipantsIntoStore(s) {
   if (!Array.isArray(records) || records.length === 0) {
     return 0;
   }
-  const summary = importParticipantsIntoStore(s, records, { mode: 'replace' });
+  const summary = importParticipantsIntoStore(s, records, { mode: 'replace', skipPersist: true });
   s.staticSeedCount = summary.inserted;
   return summary.inserted;
 }
 
+function loadStaticLogsIntoStore(s) {
+  if (!fs.existsSync(STATIC_LOGS_PATH)) {
+    return 0;
+  }
+  const raw = fs.readFileSync(STATIC_LOGS_PATH, 'utf8');
+  const logs = JSON.parse(raw);
+  if (!Array.isArray(logs) || logs.length === 0) {
+    return 0;
+  }
+  return importAuditLogsIntoStore(s, logs, { mode: 'replace' });
+}
+
 function getDb() {
   if (store) return store;
+  const fromDisk = loadStoreFromDisk();
+  if (fromDisk) {
+    store = fromDisk;
+    return store;
+  }
   store = createEmptyStore();
   loadStaticParticipantsIntoStore(store);
+  loadStaticLogsIntoStore(store);
+  persistStore(store);
   return store;
 }
 
@@ -146,6 +329,7 @@ function updateSettings(patch = {}) {
   }
 
   s.settings = next;
+  persistStore(s);
   return getSettings();
 }
 
@@ -180,6 +364,7 @@ function createCounter({ name, label = '', modeOverride = 'global' }) {
     created_at: new Date().toISOString(),
   };
   s.counters.push(counter);
+  persistStore(s);
   return cloneCounter(counter);
 }
 
@@ -202,6 +387,7 @@ function updateCounter(id, patch = {}) {
     existing.is_active = patch.isActive ? 1 : 0;
   }
 
+  persistStore(s);
   return cloneCounter(existing);
 }
 
@@ -214,6 +400,7 @@ function deleteCounter(id) {
   const idx = s.counters.findIndex((c) => c.id === numId);
   if (idx === -1) return false;
   s.counters.splice(idx, 1);
+  persistStore(s);
   return true;
 }
 
@@ -399,6 +586,8 @@ function claimDistribution({ participantId, distributionType, counterId, operato
       created_at: now,
     });
 
+    persistStore(s);
+
     return {
       alreadyClaimed: true,
       distributionType,
@@ -444,6 +633,8 @@ function claimDistribution({ participantId, distributionType, counterId, operato
     details: itemDetail,
     created_at: now,
   });
+
+  persistStore(s);
 
   return {
     alreadyClaimed: false,
@@ -498,6 +689,8 @@ function revokeDistribution({ participantId, distributionType, counterId, operat
     details: detailText,
     created_at: now,
   });
+
+  persistStore(s);
 
   return {
     participant: serializeParticipant(row),
@@ -772,7 +965,105 @@ function getLogs({ limit = 50, action = 'all', distributionType = 'all', counter
   return out;
 }
 
-function importParticipantsIntoStore(s, records, { mode = 'replace' } = {}) {
+function resolveCounter(s, counterId, counterName) {
+  if (counterId != null && counterId !== '') {
+    const byId = s.counters.find((c) => c.id === Number(counterId));
+    if (byId) return { id: byId.id, name: byId.name };
+  }
+  const cleanName = cleanText(counterName);
+  if (cleanName) {
+    const lower = cleanName.toLowerCase();
+    const byName = s.counters.find((c) => c.name.toLowerCase() === lower);
+    if (byName) return { id: byName.id, name: byName.name };
+    return { id: counterId != null && counterId !== '' ? Number(counterId) : null, name: cleanName };
+  }
+  return { id: null, name: '' };
+}
+
+function applyClaimFieldsFromRecord(s, targetRow, rec, kind, now) {
+  const claimed = isTruthyClaimStatus(rec[`${kind}Claimed`] ?? rec[`${kind}_claimed`]);
+  if (!claimed || targetRow[`${kind}_claimed`]) return;
+
+  const rawAt = rec[`${kind}ClaimedAt`] ?? rec[`${kind}_claimed_at`];
+  const parsedAt = parseFlexibleTimestampToIso(rawAt) || now;
+  const resolved = resolveCounter(
+    s,
+    rec[`${kind}CounterId`] ?? rec[`${kind}_counter_id`],
+    rec[`${kind}CounterName`] ?? rec[`${kind}_counter_name`]
+  );
+  const operator = cleanText(rec[`${kind}Operator`] ?? rec[`${kind}_operator`]);
+
+  targetRow[`${kind}_claimed`] = 1;
+  targetRow[`${kind}_claimed_at`] = parsedAt;
+  targetRow[`${kind}_counter_id`] = resolved.id;
+  targetRow[`${kind}_counter_name`] = resolved.name || s.counters[0]?.name || 'Counter 1';
+  targetRow[`${kind}_operator`] = operator;
+}
+
+function importAuditLogsIntoStore(s, auditLogs, { mode = 'replace' } = {}) {
+  if (!Array.isArray(auditLogs) || auditLogs.length === 0) return 0;
+
+  if (mode === 'replace') {
+    s.claimLogs = [];
+    s.nextLogId = 1;
+  }
+
+  // Only deduplicate against logs already in store prior to this import batch
+  const preExistingSigs = new Set(
+    s.claimLogs.map(
+      (l) => `${l.created_at}|${l.action}|${l.distribution_type}|${normalizeBib(l.bib_id)}`
+    )
+  );
+
+  const sortedLogs = [...auditLogs].sort((a, b) =>
+    String(a.created_at || a.createdAt || '').localeCompare(String(b.created_at || b.createdAt || ''))
+  );
+
+  let added = 0;
+  for (const entry of sortedLogs) {
+    const bibDisplay = formatBibDisplay(entry.bib_id ?? entry.bibId);
+    const bibNorm = normalizeBib(bibDisplay);
+    const action = cleanText(entry.action).toLowerCase() || 'claimed';
+    const distType =
+      cleanText(entry.distribution_type ?? entry.distributionType).toLowerCase() === 'meal'
+        ? 'meal'
+        : 'jersey';
+    const createdAt =
+      parseFlexibleTimestampToIso(entry.created_at ?? entry.createdAt) || new Date().toISOString();
+    const sig = `${createdAt}|${action}|${distType}|${bibNorm}`;
+    if (preExistingSigs.has(sig)) continue;
+
+    const participant = bibNorm ? s.participantByBibNorm.get(bibNorm) : null;
+    const resolved = resolveCounter(
+      s,
+      entry.counter_id ?? entry.counterId,
+      entry.counter_name ?? entry.counterName
+    );
+
+    appendClaimLog(s, {
+      participant_id: participant ? participant.id : entry.participant_id ?? null,
+      bib_id: participant ? participant.bib_id : bibDisplay,
+      participant_name:
+        cleanText(entry.participant_name ?? entry.participantName) || participant?.name || '',
+      mobile: cleanMobileRaw(entry.mobile) || participant?.mobile || '',
+      distribution_type: distType,
+      action,
+      counter_id: resolved.id,
+      counter_name: resolved.name || 'Counter 1',
+      operator_name: cleanText(entry.operator_name ?? entry.operatorName),
+      details: cleanText(entry.details),
+      created_at: createdAt,
+    });
+    added += 1;
+  }
+  return added;
+}
+
+function importParticipantsIntoStore(
+  s,
+  records,
+  { mode = 'replace', auditLogs = [], skipPersist = false } = {}
+) {
   const now = new Date().toISOString();
   let inserted = 0;
   let updated = 0;
@@ -783,6 +1074,7 @@ function importParticipantsIntoStore(s, records, { mode = 'replace' } = {}) {
   const prevLogs = s.claimLogs;
   const prevNextParticipantId = s.nextParticipantId;
   const prevNextLogId = s.nextLogId;
+  const prevExplicitlyCleared = s.explicitlyCleared;
 
   try {
     if (mode === 'replace') {
@@ -842,6 +1134,8 @@ function importParticipantsIntoStore(s, records, { mode = 'replace' } = {}) {
         existing.jersey_size = jerseySize;
         existing.meal_type = mealType;
         existing.extra = extra;
+        applyClaimFieldsFromRecord(s, existing, rec, 'jersey', now);
+        applyClaimFieldsFromRecord(s, existing, rec, 'meal', now);
         updated += 1;
       } else {
         const newRow = {
@@ -872,17 +1166,32 @@ function importParticipantsIntoStore(s, records, { mode = 'replace' } = {}) {
           meal_operator: '',
           created_at: now,
         };
+        applyClaimFieldsFromRecord(s, newRow, rec, 'jersey', now);
+        applyClaimFieldsFromRecord(s, newRow, rec, 'meal', now);
         s.participants.push(newRow);
         s.participantById.set(newRow.id, newRow);
         s.participantByBibNorm.set(newRow.bib_norm, newRow);
         inserted += 1;
       }
     });
+
+    if (Array.isArray(auditLogs) && auditLogs.length > 0) {
+      importAuditLogsIntoStore(s, auditLogs, { mode });
+    }
+
+    if (s.participants.length > 0) {
+      s.explicitlyCleared = false;
+    }
+
+    if (!skipPersist) {
+      persistStore(s);
+    }
   } catch (err) {
     s.participants = prevParticipants;
     s.claimLogs = prevLogs;
     s.nextParticipantId = prevNextParticipantId;
     s.nextLogId = prevNextLogId;
+    s.explicitlyCleared = prevExplicitlyCleared;
     rebuildParticipantIndexes(s);
     throw err;
   }
@@ -890,9 +1199,9 @@ function importParticipantsIntoStore(s, records, { mode = 'replace' } = {}) {
   return { inserted, updated, skipped, errors };
 }
 
-function importParticipants(records, { mode = 'replace' } = {}) {
+function importParticipants(records, { mode = 'replace', auditLogs = [] } = {}) {
   const s = getDb();
-  return importParticipantsIntoStore(s, records, { mode });
+  return importParticipantsIntoStore(s, records, { mode, auditLogs });
 }
 
 function resetData(scope = 'both') {
@@ -935,14 +1244,18 @@ function resetData(scope = 'both') {
     s.claimLogs = [];
     s.nextParticipantId = 1;
     s.nextLogId = 1;
+    s.explicitlyCleared = true;
     rebuildParticipantIndexes(s);
   } else {
     throw new Error('Invalid reset scope');
   }
+
+  persistStore(s);
 }
 
 module.exports = {
   getDb,
+  getStateFilePath: () => STATE_FILE_PATH,
   getSettings,
   updateSettings,
   getCounters,

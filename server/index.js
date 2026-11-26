@@ -24,7 +24,7 @@ const io = new Server(server, {
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-// Initialize in-memory store and load static participants eagerly
+// Initialize persistent store (loads saved state or falls back to static seed)
 const store = db.getDb();
 
 // Track live socket presence per counter/view
@@ -119,10 +119,14 @@ io.on('connection', (socket) => {
 
 // API Routes
 app.get('/api/health', (_req, res) => {
+  const totals = db.getStats().totals;
   res.json({
     ok: true,
-    storage: 'memory',
-    participants: db.getStats().totals.totalParticipants,
+    storage: 'persistent-file',
+    stateFile: path.basename(db.getStateFilePath()),
+    participants: totals.totalParticipants,
+    jerseyClaimed: totals.jerseyClaimed,
+    mealClaimed: totals.mealClaimed,
     time: new Date().toISOString(),
   });
 });
@@ -395,6 +399,7 @@ app.post('/api/upload/commit', (req, res) => {
     const extracted = excel.extractMappedRecords(entry.buffer, { sheetName, mapping });
     const summary = db.importParticipants(extracted.records, {
       mode: importMode === 'merge' ? 'merge' : 'replace',
+      auditLogs: extracted.auditLogs,
     });
 
     pendingUploads.delete(uploadToken);
@@ -499,7 +504,10 @@ if (fs.existsSync(DIST_DIR)) {
 
 server.listen(PORT, '0.0.0.0', () => {
   const urls = getNetworkUrls(PORT);
-  console.log(`\n🏃 SRM RUN 6.0 Distribution Server running! (in-memory mode, ${store.participants.length} participants loaded)`);
+  const bootStats = db.getStats().totals;
+  console.log(
+    `\n🏃 SRM RUN 6.0 Distribution Server running! (persistent storage: ${db.getStateFilePath()}, ${bootStats.totalParticipants} participants, ${bootStats.jerseyClaimed} jerseys & ${bootStats.mealClaimed} meals claimed)`
+  );
   for (const url of urls) {
     console.log(`   ➜ ${url}`);
   }

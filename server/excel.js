@@ -1,6 +1,6 @@
 const XLSX = require('xlsx');
 const ExcelJS = require('exceljs');
-const { cleanText, cleanMobileRaw } = require('./utils');
+const { cleanText, cleanMobileRaw, parseFlexibleTimestampToIso, isTruthyClaimStatus } = require('./utils');
 
 const FIELD_PATTERNS = {
   bibId: [
@@ -75,10 +75,23 @@ function scoreHeaderMatch(headerNorm, patterns) {
   return 0;
 }
 
+const REPORT_CLAIM_HEADER_KEYS = {
+  jerseyStatus: 'jersey status',
+  jerseyClaimedAt: 'jersey claimed at',
+  jerseyCounter: 'jersey counter',
+  jerseyOperator: 'jersey operator',
+  mealStatus: 'meal status',
+  mealClaimedAt: 'meal claimed at',
+  mealCounter: 'meal counter',
+  mealOperator: 'meal operator',
+};
+
+const REPORT_CLAIM_HEADER_SET = new Set(Object.values(REPORT_CLAIM_HEADER_KEYS));
+
 function detectHeaderRowIndex(matrix) {
   let bestIdx = 0;
   let bestScore = -1;
-  const maxScan = Math.min(matrix.length, 10);
+  const maxScan = Math.min(matrix.length, 40);
 
   for (let r = 0; r < maxScan; r += 1) {
     const row = matrix[r] || [];
@@ -110,7 +123,8 @@ function parseSheetMatrix(workbook, requestedSheet) {
     throw new Error('The uploaded workbook contains no sheets.');
   }
 
-  const sheetName = requestedSheet && sheetNames.includes(requestedSheet) ? requestedSheet : sheetNames[0];
+  const defaultSheet = sheetNames.includes('Distribution List') ? 'Distribution List' : sheetNames[0];
+  const sheetName = requestedSheet && sheetNames.includes(requestedSheet) ? requestedSheet : defaultSheet;
   const sheet = workbook.Sheets[sheetName];
   const matrix = XLSX.utils.sheet_to_json(sheet, {
     header: 1,
@@ -204,27 +218,95 @@ function previewSpreadsheet(buffer, requestedSheet) {
   };
 }
 
+function extractClaimStateFromRow(row, headerByNorm, kind) {
+  const statusCol = headerByNorm.get(REPORT_CLAIM_HEADER_KEYS[`${kind}Status`]);
+  const atCol = headerByNorm.get(REPORT_CLAIM_HEADER_KEYS[`${kind}ClaimedAt`]);
+  const counterCol = headerByNorm.get(REPORT_CLAIM_HEADER_KEYS[`${kind}Counter`]);
+  const operatorCol = headerByNorm.get(REPORT_CLAIM_HEADER_KEYS[`${kind}Operator`]);
+
+  const claimed = statusCol ? isTruthyClaimStatus(row[statusCol]) : false;
+  if (!claimed) {
+    return {
+      [`${kind}Claimed`]: false,
+      [`${kind}ClaimedAt`]: null,
+      [`${kind}CounterName`]: null,
+      [`${kind}Operator`]: '',
+    };
+  }
+
+  return {
+    [`${kind}Claimed`]: true,
+    [`${kind}ClaimedAt`]: atCol ? parseFlexibleTimestampToIso(row[atCol]) : null,
+    [`${kind}CounterName`]: counterCol ? cleanText(row[counterCol]) : '',
+    [`${kind}Operator`]: operatorCol ? cleanText(row[operatorCol]) : '',
+  };
+}
+
+function extractAuditLogsFromWorkbook(workbook) {
+  const logSheet = workbook.Sheets['Audit & Warnings Log'];
+  if (!logSheet) return [];
+  const rawLogs = XLSX.utils.sheet_to_json(logSheet, { defval: '', raw: false });
+  return rawLogs
+    .map((l) => {
+      const bibId = cleanText(l['Bib ID']);
+      const distType = cleanText(l['Distribution Type']).toLowerCase();
+      const action = cleanText(l['Action']).toLowerCase();
+      if (!bibId || !action) return null;
+      return {
+        bib_id: bibId,
+        participant_name: cleanText(l['Participant Name']),
+        mobile: cleanMobileRaw(l['Mobile']),
+        distribution_type: distType === 'meal' ? 'meal' : 'jersey',
+        action,
+        counter_name: cleanText(l['Counter']) || 'Counter 1',
+        operator_name: cleanText(l['Operator']),
+        details: cleanText(l['Details']),
+        created_at: parseFlexibleTimestampToIso(l['Timestamp']) || new Date().toISOString(),
+      };
+    })
+    .filter(Boolean);
+}
+
 function extractMappedRecords(buffer, { sheetName, mapping } = {}) {
   const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true });
   const parsed = parseSheetMatrix(workbook, sheetName);
   const resolvedMapping = mapping || autoDetectMapping(parsed.headers);
 
   const mappedColumns = new Set(Object.values(resolvedMapping).filter(Boolean));
+  const headerByNorm = new Map();
+  const excludedExtraHeaders = new Set(mappedColumns);
 
-  const records = parsed.rows.map((row) => {
-    const first = resolvedMapping.name ? cleanText(row[resolvedMapping.name]) : '';
+  for (const h of parsed.headers) {
+    const norm = normalizeHeader(h);
+    if (!headerByNorm.has(norm)) headerByNorm.set(norm, h);
+    if (REPORT_CLAIM_HEADER_SET.has(norm)) {
+      excludedExtraHeaders.add(h);
+    }
+  }
+
+  const records = [];
+  for (const row of parsed.rows) {
+    const bibCell = resolvedMapping.bibId ? cleanText(row[resolvedMapping.bibId]) : '';
+    const nameCell = resolvedMapping.name ? cleanText(row[resolvedMapping.name]) : '';
+    const mobileCell = resolvedMapping.mobile ? cleanText(row[resolvedMapping.mobile]) : '';
+    // Stop if a combined CSV stacked the Audit & Warnings Log section below Distribution List
+    if (bibCell === 'Timestamp' && nameCell === 'Action' && mobileCell === 'Distribution Type') {
+      break;
+    }
+
+    const first = nameCell;
     const last = resolvedMapping.lastName ? cleanText(row[resolvedMapping.lastName]) : '';
     const fullName = last && first && !first.toLowerCase().endsWith(last.toLowerCase()) ? `${first} ${last}` : first;
 
     const extra = {};
     for (const h of parsed.headers) {
-      if (!mappedColumns.has(h) && cleanText(row[h]) !== '') {
+      if (!excludedExtraHeaders.has(h) && cleanText(row[h]) !== '') {
         extra[h] = cleanText(row[h]);
       }
     }
 
-    return {
-      bibId: resolvedMapping.bibId ? cleanText(row[resolvedMapping.bibId]) : '',
+    records.push({
+      bibId: bibCell,
       name: fullName,
       mobile: resolvedMapping.mobile ? cleanMobileRaw(row[resolvedMapping.mobile]) : '',
       jerseySize: resolvedMapping.jerseySize ? cleanText(row[resolvedMapping.jerseySize]) : '',
@@ -233,13 +315,18 @@ function extractMappedRecords(buffer, { sheetName, mapping } = {}) {
       email: resolvedMapping.email ? cleanText(row[resolvedMapping.email]) : '',
       gender: resolvedMapping.gender ? cleanText(row[resolvedMapping.gender]) : '',
       extra,
-    };
-  });
+      ...extractClaimStateFromRow(row, headerByNorm, 'jersey'),
+      ...extractClaimStateFromRow(row, headerByNorm, 'meal'),
+    });
+  }
+
+  const auditLogs = extractAuditLogsFromWorkbook(workbook);
 
   return {
     sheetName: parsed.sheetName,
     totalRows: records.length,
     records,
+    auditLogs,
   };
 }
 
