@@ -51,6 +51,13 @@ export default function CounterView() {
   const inputRef = useRef(null);
   const selectedRunnerRef = useRef(null);
   selectedRunnerRef.current = selectedRunner;
+  const autoLookupTimerRef = useRef(null);
+  const lookupAbortRef = useRef(null);
+  const lookupSeqRef = useRef(0);
+  const skipClearOnEmptyRef = useRef(false);
+  const quickScanClaimRef = useRef(quickScanClaim);
+  quickScanClaimRef.current = quickScanClaim;
+  const performLookupRef = useRef(null);
 
   const isMeal = effectiveCounterMode === 'meal';
 
@@ -183,6 +190,7 @@ export default function CounterView() {
             : res.participant.jerseyClaimedAt,
         counterName: selectedCounter?.name || 'Counter',
       });
+      skipClearOnEmptyRef.current = true;
       setQuery('');
       setTimeout(() => inputRef.current?.focus(), 60);
     } catch (err) {
@@ -207,45 +215,153 @@ export default function CounterView() {
     }
   };
 
+  const performLookup = useCallback(
+    async (rawInput, { source = 'auto' } = {}) => {
+      const raw = String(rawInput || '').trim();
+      if (!raw) return;
+
+      if (lookupAbortRef.current) {
+        lookupAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      lookupAbortRef.current = controller;
+      const reqSeq = ++lookupSeqRef.current;
+
+      setSearching(true);
+      setNotFoundQuery('');
+      setClaimBanner(null);
+
+      try {
+        const data = await apiJson(`/api/lookup?q=${encodeURIComponent(raw)}`, {
+          signal: controller.signal,
+        });
+        if (reqSeq !== lookupSeqRef.current) return;
+
+        setLookupResult(data);
+
+        if (data.exactMatches.length === 1) {
+          const match = data.exactMatches[0];
+          if (quickScanClaim) {
+            setSelectedRunner(match);
+            await handleClaim(match);
+          } else {
+            selectRunnerAndCheck(match);
+          }
+        } else if (data.exactMatches.length > 1) {
+          // Multiple participants share this mobile number
+          setSelectedRunner(null);
+        } else if (data.suggestions.length === 1 && (source === 'submit' || raw.length >= 4)) {
+          selectRunnerAndCheck(data.suggestions[0]);
+        } else if (data.suggestions.length === 0) {
+          setSelectedRunner(null);
+          setNotFoundQuery(raw);
+          if (source === 'submit' && settings.soundEnabled) {
+            playWarningAlert();
+          }
+        } else {
+          setSelectedRunner(null);
+        }
+      } catch (err) {
+        if (err.name === 'AbortError' || reqSeq !== lookupSeqRef.current) return;
+        pushToast({ type: 'warning', title: 'Lookup Failed', message: err.message });
+      } finally {
+        if (reqSeq === lookupSeqRef.current) {
+          setSearching(false);
+        }
+      }
+    },
+    [quickScanClaim, selectRunnerAndCheck, handleClaim, settings.soundEnabled, pushToast]
+  );
+
+  performLookupRef.current = performLookup;
+
   const handleSearch = async (e, overrideQuery) => {
     if (e) e.preventDefault();
     const raw = (overrideQuery !== undefined ? overrideQuery : query).trim();
     if (!raw) return;
-
-    setSearching(true);
-    setNotFoundQuery('');
-    setClaimBanner(null);
-
-    try {
-      const data = await apiJson(`/api/lookup?q=${encodeURIComponent(raw)}`);
-      setLookupResult(data);
-
-      if (data.exactMatches.length === 1) {
-        const match = data.exactMatches[0];
-        if (quickScanClaim) {
-          setSelectedRunner(match);
-          await handleClaim(match);
-        } else {
-          selectRunnerAndCheck(match);
-        }
-      } else if (data.exactMatches.length > 1) {
-        // Multiple participants share this mobile number
-        setSelectedRunner(null);
-      } else if (data.suggestions.length === 1) {
-        selectRunnerAndCheck(data.suggestions[0]);
-      } else if (data.suggestions.length === 0) {
-        setSelectedRunner(null);
-        setNotFoundQuery(raw);
-        if (settings.soundEnabled) playWarningAlert();
-      } else {
-        setSelectedRunner(null);
-      }
-    } catch (err) {
-      pushToast({ type: 'warning', title: 'Lookup Failed', message: err.message });
-    } finally {
-      setSearching(false);
+    if (autoLookupTimerRef.current) {
+      clearTimeout(autoLookupTimerRef.current);
+      autoLookupTimerRef.current = null;
     }
+    await performLookup(raw, { source: 'submit' });
   };
+
+  // Automatically capture and look up Bib ID / Mobile / Name as the operator types or scans
+  useEffect(() => {
+    if (autoLookupTimerRef.current) {
+      clearTimeout(autoLookupTimerRef.current);
+      autoLookupTimerRef.current = null;
+    }
+
+    const trimmed = query.trim();
+    if (!trimmed) {
+      if (lookupAbortRef.current) {
+        lookupAbortRef.current.abort();
+        lookupAbortRef.current = null;
+      }
+      lookupSeqRef.current += 1;
+      setSearching(false);
+      if (skipClearOnEmptyRef.current) {
+        skipClearOnEmptyRef.current = false;
+        return;
+      }
+      setLookupResult(null);
+      setSelectedRunner(null);
+      setClaimBanner(null);
+      setNotFoundQuery('');
+      return;
+    }
+
+    if (trimmed.length < 2) {
+      setNotFoundQuery('');
+      return;
+    }
+
+    const delayMs = quickScanClaimRef.current ? 220 : 160;
+    autoLookupTimerRef.current = setTimeout(() => {
+      autoLookupTimerRef.current = null;
+      performLookupRef.current?.(trimmed, { source: 'auto' });
+    }, delayMs);
+
+    return () => {
+      if (autoLookupTimerRef.current) {
+        clearTimeout(autoLookupTimerRef.current);
+        autoLookupTimerRef.current = null;
+      }
+    };
+  }, [query]);
+
+  // Global keyboard / barcode scanner capture when Counter Desk is active
+  useEffect(() => {
+    const onGlobalKeyDown = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      const active = document.activeElement;
+      const tag = active?.tagName;
+      const inField =
+        tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active?.isContentEditable;
+      if (inField) return;
+
+      if (e.key.length === 1 && /^[a-zA-Z0-9+\-]$/.test(e.key)) {
+        e.preventDefault();
+        inputRef.current?.focus();
+        const hadResolvedCard = Boolean(selectedRunnerRef.current);
+        if (hadResolvedCard) {
+          setSelectedRunner(null);
+          setClaimBanner(null);
+          setNotFoundQuery('');
+        }
+        setQuery((prev) => (hadResolvedCard ? e.key : prev + e.key));
+      }
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKeyDown);
+      if (lookupAbortRef.current) {
+        lookupAbortRef.current.abort();
+      }
+    };
+  }, []);
 
   const handleRevoke = async () => {
     if (!selectedRunner) return;
@@ -279,11 +395,21 @@ export default function CounterView() {
   };
 
   const clearLookup = () => {
+    if (autoLookupTimerRef.current) {
+      clearTimeout(autoLookupTimerRef.current);
+      autoLookupTimerRef.current = null;
+    }
+    if (lookupAbortRef.current) {
+      lookupAbortRef.current.abort();
+      lookupAbortRef.current = null;
+    }
+    skipClearOnEmptyRef.current = false;
     setQuery('');
     setLookupResult(null);
     setSelectedRunner(null);
     setClaimBanner(null);
     setNotFoundQuery('');
+    setSearching(false);
     inputRef.current?.focus();
   };
 
@@ -434,9 +560,15 @@ export default function CounterView() {
             onSubmit={handleSearch}
             className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-3"
           >
-            <label className="block text-sm font-bold text-slate-800">
-              Enter Bib ID or Mobile Number
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-sm font-bold text-slate-800">
+                Enter or Scan Bib ID / Mobile Number
+              </label>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                Auto-Capture ON
+              </span>
+            </div>
             <div className="flex flex-col sm:flex-row gap-3">
               <div className="relative flex-1">
                 <ScanBarcode className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
@@ -444,11 +576,14 @@ export default function CounterView() {
                   ref={inputRef}
                   type="text"
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    skipClearOnEmptyRef.current = false;
+                    setQuery(e.target.value);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') clearLookup();
                   }}
-                  placeholder="e.g. 1001 or 9876543210 (Press Enter)"
+                  placeholder="e.g. SF101, SM101, TSRMR-SF001, or 8015754867 (auto-captures)"
                   className="w-full pl-12 pr-4 py-3.5 rounded-xl border-2 border-slate-200 font-mono-code text-lg font-bold text-slate-900 focus:outline-none focus:border-slate-900 transition"
                 />
               </div>
@@ -471,7 +606,7 @@ export default function CounterView() {
               )}
             </div>
             <p className="text-xs text-slate-500">
-              Works with Bib IDs, 10-digit or +91 mobile numbers, or partial runner names.
+              Automatically captures Bib IDs, TSRMR-* aliases, mobile numbers, or runner names as you type or scan — no Enter key needed.
             </p>
           </form>
 
